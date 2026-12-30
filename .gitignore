@@ -12,6 +12,9 @@ venv/
 .idea/
 .vscode/
 
+# Lokalno spremljene cijene
+data/cache/
+
 # Environment variables
 .env
 .env.*

@@ -1,15 +1,133 @@
-import requests
+import json
+import os
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
-import os
+from pathlib import Path
+
+import requests
 from dotenv import load_dotenv
 
-load_dotenv()
+# Uvijek se čita .env iz glavne mape projekta.
+load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=True)
 
 API_KEY = os.getenv("ENTSOE_API_KEY")
 
+API_URL = "https://web-api.tp.entsoe.eu/api"
 
-def _parse_prices_from_xml(xml_text):
+# Objavljene cijene za neki dan više se ne mijenjaju, pa se svaki
+# uspješno dohvaćen dan sprema lokalno i kasnije čita bez interneta.
+CACHE_DIR = Path(__file__).resolve().parents[1] / "data" / "cache"
+
+# ENTSO-E zna odgovarati sporo (20-ak sekundi) ili kratko ne raditi,
+# zato se privremene greške ponavljaju.
+MAX_ATTEMPTS = 3
+TIMEOUT_S = 45
+RETRY_STATUS = {429, 500, 502, 503, 504, 599}
+
+
+def _cache_path(day):
+    return CACHE_DIR / f"entsoe_{day:%Y-%m-%d}.json"
+
+
+def _read_cache(day):
+    """Vraća (prices, resolution_min) za spremljeni dan ili None."""
+
+    try:
+
+        data = json.loads(_cache_path(day).read_text(encoding="utf-8"))
+
+        prices = [float(p) for p in data["prices"]]
+        resolution_min = int(data["resolution_minutes"])
+
+    except (OSError, ValueError, KeyError, TypeError):
+
+        return None
+
+    if resolution_min <= 0 or len(prices) != 24 * 60 // resolution_min:
+        return None
+
+    return prices, resolution_min
+
+
+def _write_cache(day, prices, resolution_min):
+
+    try:
+
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+        _cache_path(day).write_text(
+            json.dumps(
+                {"prices": prices, "resolution_minutes": resolution_min}
+            ),
+            encoding="utf-8"
+        )
+
+    except OSError as e:
+
+        print("Cijene nisu spremljene lokalno:", type(e).__name__)
+
+
+def _request_prices(session, params):
+    """Šalje upit uz ponavljanje. Vraća XML tekst ili None.
+
+    Iznimke se ne ispisuju u cijelosti jer sadrže URL s API ključem."""
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+
+        try:
+
+            response = session.get(
+                API_URL,
+                params=params,
+                timeout=TIMEOUT_S
+            )
+
+            if response.status_code == 200:
+                return response.text
+
+            print(
+                f"ENTSO-E: HTTP {response.status_code} "
+                f"(pokušaj {attempt}/{MAX_ATTEMPTS})"
+            )
+
+            if response.status_code == 401:
+                print("ENTSO-E ne prihvaća API ključ. Provjerite .env.")
+
+            if response.status_code not in RETRY_STATUS:
+                return None
+
+        except requests.RequestException as e:
+
+            print(
+                f"ENTSO-E: {type(e).__name__} "
+                f"(pokušaj {attempt}/{MAX_ATTEMPTS})"
+            )
+
+        if attempt < MAX_ATTEMPTS:
+            time.sleep(2 * attempt)
+
+    return None
+
+
+def _period_date(period, ns):
+    """Datum isporuke. Dan u Hrvatskoj počinje u 22:00 ili 23:00 UTC
+    prethodnog dana, pa pomak od 2 sata daje ispravan datum."""
+
+    start = period.find("ns:timeInterval/ns:start", ns)
+
+    if start is None or not start.text:
+        return None
+
+    try:
+        utc = datetime.strptime(start.text.strip(), "%Y-%m-%dT%H:%MZ")
+    except ValueError:
+        return None
+
+    return (utc + timedelta(hours=2)).date()
+
+
+def _parse_prices_from_xml(xml_text, target_date=None):
     """
     Parsira ENTSO-E Publication_MarketDocument.
 
@@ -28,6 +146,8 @@ def _parse_prices_from_xml(xml_text):
       - PT30M → 48 vrijednosti
       - PT60M → 24 vrijednosti
 
+    Ako je zadan target_date, preskaču se razdoblja drugih dana.
+
     Vraća: (prices, resolution_minutes)
     """
 
@@ -40,6 +160,12 @@ def _parse_prices_from_xml(xml_text):
     for ts in root.findall(".//ns:TimeSeries", ns):
 
         for period in ts.findall(".//ns:Period", ns):
+
+            if (
+                target_date is not None
+                and _period_date(period, ns) not in (None, target_date)
+            ):
+                continue
 
             res_el = period.find("ns:resolution", ns)
 
@@ -114,6 +240,9 @@ def get_prices(target_date=None):
 
     session = requests.Session()
 
+    if not API_KEY:
+        print("ENTSOE_API_KEY nije postavljen u datoteci .env.")
+
     if target_date is not None:
 
         # Povijesni datum - pokušaj samo taj jedan datum
@@ -140,6 +269,23 @@ def get_prices(target_date=None):
         ]
 
     for day, label in attempts:
+
+        cached = _read_cache(day)
+
+        if cached is not None:
+
+            return {
+
+                "prices": cached[0],
+
+                "day": label,
+
+                "resolution_minutes": cached[1]
+
+            }
+
+        if not API_KEY:
+            continue
 
         start = day.replace(
             hour=0,
@@ -168,49 +314,37 @@ def get_prices(target_date=None):
 
         }
 
+        xml_text = _request_prices(session, params)
+
+        if xml_text is None:
+            continue
+
         try:
 
-            response = session.get(
-                "https://web-api.tp.entsoe.eu/api",
-                params=params,
-                timeout=30
+            prices, resolution_min = _parse_prices_from_xml(
+                xml_text,
+                day.date()
             )
 
-            if response.status_code != 200:
+        except ET.ParseError:
 
-                print("HTTP:", response.status_code)
+            print("ENTSO-E je vratio neispravan odgovor.")
 
-                continue
+            continue
 
-            prices, resolution_min = _parse_prices_from_xml(response.text)
+        if prices:
 
-            # Ako postoji barem jedan None, znači da nedostaju podaci
-            if any(p is None for p in prices):
+            _write_cache(day, prices, resolution_min)
 
-                print(
-                    "Nedostaju neki intervali "
-                    f"({sum(1 for p in prices if p is None)} od {len(prices)})."
-                )
+            return {
 
-                continue
+                "prices": prices,
 
-            expected = 24 * 60 // resolution_min
+                "day": label,
 
-            if len(prices) == expected:
+                "resolution_minutes": resolution_min
 
-                return {
-
-                    "prices": prices,
-
-                    "day": label,
-
-                    "resolution_minutes": resolution_min
-
-                }
-
-        except Exception as e:
-
-            print(e)
+            }
 
     return {
 

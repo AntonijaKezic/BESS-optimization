@@ -27,7 +27,7 @@ def get_weather_tomorrow():
         "end_date": tomorrow,
     }
 
-    response = requests.get(url, params=parameters)
+    response = requests.get(url, params=parameters, timeout=30)
 
     if response.status_code != 200:
 

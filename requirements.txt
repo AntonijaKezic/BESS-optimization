@@ -2,7 +2,9 @@ streamlit
 plotly
 pandas
 numpy
-pulp
+pulp==2.9.0
 requests
 openpyxl
 python-dotenv
+pip-system-certs; platform_system == "Windows"
+pytest

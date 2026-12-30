@@ -6,6 +6,7 @@ from datetime import datetime, date, timedelta
 from openpyxl.styles import Font
 
 import pandas as pd
+import requests
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -296,51 +297,51 @@ with st.sidebar:
     )
     
     if (
-    "results" not in st.session_state
-    or st.session_state.get("scenario") != scenario
-    or st.session_state.get("data_mode") != data_mode
+        run
+        or "results" not in st.session_state
+        or st.session_state.get("scenario") != scenario
+        or st.session_state.get("data_mode") != data_mode
     ):
 
         st.session_state["scenario"] = scenario
         st.session_state["data_mode"] = data_mode
 
-        st.session_state["results"] = run_model(
-            eta_pv,
-            p_nom_pv,
-            soc0,
-            e_max,
-            eta,
-            c_rate,
-            c_deg,
-            p_max,
-            dt,
-            scenario,
-            use_milp,
-            daily_load_kwh,
-            profile_name,
-            historical_date
-        )
+        with st.spinner(
+            "Dohvaćam podatke i pokrećem optimizaciju. "
+            "Prvi dohvat cijena može potrajati do minute..."
+        ):
 
-    if run:
+            try:
 
-        with st.spinner("Pokrećem optimizaciju..."):
+                st.session_state["results"] = run_model(
+                    eta_pv,
+                    p_nom_pv,
+                    soc0,
+                    e_max,
+                    eta,
+                    c_rate,
+                    c_deg,
+                    p_max,
+                    dt,
+                    scenario,
+                    use_milp,
+                    daily_load_kwh,
+                    profile_name,
+                    historical_date
+                )
 
-            st.session_state["results"] = run_model(
-                eta_pv,
-                p_nom_pv,
-                soc0,
-                e_max,
-                eta,
-                c_rate,
-                c_deg,
-                p_max,
-                dt,
-                scenario,
-                use_milp,
-                daily_load_kwh,
-                profile_name,
-                historical_date
-        )
+            except ValueError as e:
+
+                st.session_state.pop("results", None)
+                st.error(str(e))
+
+            except requests.RequestException:
+
+                st.session_state.pop("results", None)
+                st.error(
+                    "Nema veze s vanjskim servisom. "
+                    "Provjerite internet i pokušajte ponovno."
+                )
 
 
 # -------------------------------------------------

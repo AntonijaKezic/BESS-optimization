@@ -198,7 +198,8 @@ def run_model(
     if not prices_native or resolution_minutes is None:
 
         raise ValueError(
-            "ENTSO-E nije vratio cijene."
+            "ENTSO-E trenutačno ne vraća cijene. Pokušajte ponovno za "
+            "nekoliko minuta ili odaberite dan koji je već dohvaćen."
         )
 
     expected_native = 24 * 60 // resolution_minutes
